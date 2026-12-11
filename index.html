@@ -1893,7 +1893,13 @@ var FEED_FALLBACK = { canvas:"homework", schoology:"homework", classroom:"homewo
   blackboard:"homework", moodle:"homework", teamsnap:"practice", sportsengine:"practice", spond:"practice", gamechanger:"practice", rschool:"practice" };
 function feedMeta(id){ return FEEDS.filter(function(f){ return f.id===id; })[0] || { id:id, name:"Calendar", kind:"life" }; }
 function fetchIcs(url){
-  return CO.sb.functions.invoke("fetch-calendar", { body:{ url:normUrl(url) } }).then(function(r){
+  var cfg = window.CHANGEOVER_CONFIG || {};
+  return CO.sb.auth.getSession().then(function(sr){
+    var tok = sr && sr.data && sr.data.session && sr.data.session.access_token;
+    if (!tok) throw new Error("Sign in first.");
+    return CO.sb.functions.invoke("fetch-calendar", { body:{ url:normUrl(url) },
+      headers:{ Authorization:"Bearer "+cfg.supabaseAnonKey, "x-user-token":tok } });
+  }).then(function(r){
     if (r.error) throw new Error("Couldn't reach the calendar.");
     if (r.data && r.data.error) throw new Error(r.data.error);
     return (r.data||{}).ics || "";
