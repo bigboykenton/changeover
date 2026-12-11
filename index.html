@@ -974,7 +974,7 @@ function loadParent(teenId){
     state.parentTeen = teenId;
     enter("parent");
     CO.sb.from("docs").select("data").eq("owner", CO.user.id).eq("coll","meta").eq("id","feeds-"+teenId).maybeSingle()
-      .then(function(fr){ if (fr && fr.data && fr.data.data){ state.settings.feeds = fr.data.data; render(); } });
+      .then(function(fr){ if (fr && fr.data && fr.data.data){ state.settings.feeds = fr.data.data; render(); } state.parentFeeds = []; syncFeeds(false); });
   }).catch(function(e){ console.warn(e); toast("Couldn't load your athlete's view."); });
 }
 function enter(role){
@@ -1888,6 +1888,79 @@ function markImported(id, n){
   st.feeds[id] = Object.assign({}, st.feeds[id]||{}, { last:TODAY, count:n });
   saveSettings(st); saveParentFeeds();
 }
+/* ========== auto calendar sync ========== */
+var FEED_FALLBACK = { canvas:"homework", schoology:"homework", classroom:"homework", powerschool:"homework", campus:"homework",
+  blackboard:"homework", moodle:"homework", teamsnap:"practice", sportsengine:"practice", spond:"practice", gamechanger:"practice", rschool:"practice" };
+function feedMeta(id){ return FEEDS.filter(function(f){ return f.id===id; })[0] || { id:id, name:"Calendar", kind:"life" }; }
+function fetchIcs(url){
+  return CO.sb.functions.invoke("fetch-calendar", { body:{ url:normUrl(url) } }).then(function(r){
+    if (r.error) throw new Error("Couldn't reach the calendar.");
+    if (r.data && r.data.error) throw new Error(r.data.error);
+    return (r.data||{}).ics || "";
+  });
+}
+function applyFeed(id, events){
+  var meta = feedMeta(id), seen = {}, changed = [];
+  events.forEach(function(e){
+    var kid = icsEventId(e.uid); seen[kid] = 1;
+    var ex = state.items[kid];
+    if (ex){
+      if (ex.title!==e.title || ex.date!==e.date || (ex.time||"")!==(e.time||""))
+        changed.push(Object.assign({}, ex, { title:e.title, date:e.date, time:e.time }));
+    } else {
+      var kind = e.kind==="other" ? (FEED_FALLBACK[id] || "other") : e.kind;
+      changed.push({ id:kid, title:e.title, kind:kind, date:e.date, time:e.time, estimate:0, subtasks:[], done:false,
+        source:"ics", feed:id, feedName:meta.name });
+    }
+  });
+  if (changed.length) saveItems(changed);
+  if (events.length) itemsArr().forEach(function(i){
+    if (i.source==="ics" && i.feed===id && !seen[i.id] && i.date>=TODAY && !i.done && !i.log &&
+        (state.role!=="parent" || i.byParent)) delItem(i.id);
+  });
+  return changed.length;
+}
+function feedLinks(){
+  var out = [], mine = state.settings.feeds||{};
+  Object.keys(mine).forEach(function(k){ if (mine[k] && mine[k].url) out.push({ id:k, url:mine[k].url }); });
+  (state.parentFeeds||[]).forEach(function(pf){
+    var f = pf.feeds||{};
+    Object.keys(f).forEach(function(k){
+      if (f[k] && f[k].url && !out.some(function(o){ return o.url===f[k].url; })) out.push({ id:k, url:f[k].url });
+    });
+  });
+  return out;
+}
+function syncKey(){ return "co_sync_"+(state.role==="parent" ? state.parentTeen : "me"); }
+function syncFeeds(force){
+  if (state.syncing || !CO.sb || !state.role) return Promise.resolve();
+  if (state.role==="teen" && !state.itemsLoaded){
+    state.syncTries = (state.syncTries||0)+1;
+    if (state.syncTries < 20) setTimeout(function(){ syncFeeds(force); }, 1000);
+    return Promise.resolve();
+  }
+  var links = feedLinks();
+  if (!links.length) return Promise.resolve();
+  if (!force && Date.now() - Number(lsGet(syncKey(),"0")) < 20*60*1000) return Promise.resolve();
+  state.syncing = true; state.syncErr = [];
+  if (force) render();
+  var n = 0;
+  return links.reduce(function(pr, l){ return pr.then(function(){
+    return fetchIcs(l.url).then(function(txt){
+      var res = parseICS(txt);
+      n += applyFeed(l.id, res.events);
+    }).catch(function(e){ state.syncErr.push(feedMeta(l.id).name+": "+(e.message||"couldn't load")); });
+  }); }, Promise.resolve()).then(function(){
+    state.syncing = false; lsSet(syncKey(), String(Date.now()));
+    render();
+    if (force) toast(state.syncErr.length ? "Some calendars didn't load." : (n ? n+" updates from the calendars." : "Calendars are up to date."));
+  });
+}
+function syncAgo(){
+  var t = Number(lsGet(syncKey(),"0")); if (!t) return "";
+  var m = Math.round((Date.now()-t)/60000);
+  return m<1 ? "just now" : m<60 ? m+" min ago" : m<1440 ? Math.round(m/60)+" hr ago" : Math.round(m/1440)+" days ago";
+}
 function connectionsCard(){
   var c = card("topblue");
   var saved = Object.keys(state.settings.feeds||{}).length;
@@ -1895,12 +1968,16 @@ function connectionsCard(){
   c.innerHTML = '<div class="cardhead"><div><div class="eyebrow b">Connections</div>'+
     '<h3 style="margin-top:.25rem;">'+(par?'Bring their calendars in':'Calendars')+'</h3></div>'+
     '<button type="button" class="btn '+(par?'primary':'quiet tiny')+'" id="openConn">'+(par?'Open':'Do it myself')+'</button></div>'+
-    (par ? '<p class="prose small">School, team and club calendars: Google Calendar, Canvas, Schoology, TeamSnap and more. '+
-        'Everything you bring in shows on their schedule, so they don\'t have to set it up. '+
-        (saved ? saved+' link'+(saved===1?"":"s")+' saved.' : 'Save each link once, then bring the file in whenever you want to update.')+'</p>'
-      : '<p class="prose small">Your parent or caregiver can bring your school and team calendars in for you from their Changeover account. '+
-        'Anything they add shows up here, marked as added by them.</p>');
+    (par ? '<p class="prose small">Paste their school and team calendar links once (Canvas, Schoology, Google Classroom, TeamSnap and more). '+
+        'Every homework deadline, test, practice and game comes in by itself and stays up to date, and their daily plan is built around it.</p>'
+      : '<p class="prose small">Your parent or caregiver can connect your school and team calendars from their Changeover account. '+
+        'Deadlines, practices and games then show up here by themselves.</p>')+
+    (feedLinks().length ? '<div class="row" style="margin-top:.625rem;gap:.5rem;align-items:center;">'+
+        '<span class="small muted">'+(state.syncing ? "Updating calendars…" : feedLinks().length+" calendar"+(feedLinks().length===1?"":"s")+" connected"+(syncAgo()?" · updated "+syncAgo():""))+'</span>'+
+        (state.syncing ? "" : '<button type="button" class="btn quiet tiny" id="syncNow">Update now</button>')+'</div>' : "")+
+    ((state.syncErr||[]).length ? '<p class="small" style="color:var(--red);margin-top:.375rem;">'+state.syncErr.map(esc).join("<br>")+'</p>' : "");
   c.querySelector("#openConn").addEventListener("click", openConnections);
+  var sn = c.querySelector("#syncNow"); if (sn) sn.addEventListener("click", function(){ syncFeeds(true); });
   return c;
 }
 function openConnections(){
@@ -1910,12 +1987,12 @@ function openConnections(){
     $("#modalSlot").innerHTML = '<div class="overlay" role="dialog" aria-modal="true"><div class="sheet wide">'+
       '<h2>'+(state.role==="parent"?"Connect their calendars":"Connect a calendar")+'</h2>'+
       '<div class="note" style="margin:.75rem 0 1rem;"><span aria-hidden="true">i</span><div>'+
-        '<b>Read this once.</b> Every app below gives you a calendar link. That link is the address this app needs. '+
-        'This page is not allowed to call out to other websites, so it cannot download the link by itself. '+
-        'You do it in two taps: press <b>Open link</b>, which saves the file, then drag that file into the box below. '+
-        'Your link is saved here, so you only find it once.</div></div>'+
-
-      '<div class="drop" id="dz">'+
+        '<b>Paste a link, press Save. That\'s it.</b> Find the app below, follow the short steps to copy its calendar link, and paste it in. '+
+        'Changeover checks every link each time the app opens, so new homework, tests, practices and games show up by themselves, '+
+        'and the daily plan is built around them.</div></div>'+
+      '<div id="connList"></div>'+
+      '<details style="margin-top:1.25rem;"><summary class="small" style="cursor:pointer;font-weight:700;">No link? Bring in a calendar file instead</summary>'+
+      '<div class="drop" id="dz" style="margin-top:.75rem;">'+
         '<p style="margin-bottom:.625rem;"><b>Drop a calendar file here</b></p>'+
         '<p class="small muted" style="margin-bottom:.75rem;">The file ends in .ics</p>'+
         '<input type="file" id="fFile" accept=".ics,.ical,text/calendar" style="display:none;">'+
@@ -1924,7 +2001,7 @@ function openConnections(){
         '<textarea id="fText" rows="2" placeholder="BEGIN:VCALENDAR ..."></textarea></label>'+
       '<div class="row" style="margin-top:.5rem;"><button type="button" class="btn primary" id="fRead">Read it</button>'+
         '<span class="small muted" id="fStat"></span></div>'+
-      '<div id="fReview" style="margin-top:.75rem;"></div>'+
+      '<div id="fReview" style="margin-top:.75rem;"></div></details>'+
 
       (state.ask ? '<div style="margin-top:1.5rem;border-top:.0625rem solid var(--line);padding-top:1rem;">'+
         '<h3>Paste anything else</h3>'+
@@ -1936,9 +2013,7 @@ function openConnections(){
           (state.aiError?'<span class="small" style="color:var(--red);">'+esc(state.aiError)+'</span>':"")+'</div>'+
         '<div id="pReview" style="margin-top:.75rem;"></div></div>' : "")+
 
-      '<div style="margin-top:1.5rem;border-top:.0625rem solid var(--line);padding-top:1rem;">'+
-        '<h3>Where to find your link</h3>'+
-        '<p class="prose small" style="margin:.25rem 0 .75rem;">Paste a link once and it stays here.</p>'+
+      '<template id="connTpl">'+
         FEEDS.map(function(f){
           var saved = feeds[f.id]||{};
           return '<div class="conn">'+
@@ -1948,22 +2023,20 @@ function openConnections(){
             '<div class="ctrl">'+
               '<input type="url" data-url="'+f.id+'" value="'+esc(saved.url||"")+'" placeholder="Paste the link here" aria-label="Calendar link for '+esc(f.name)+'">'+
               '<button type="button" class="btn tiny" data-save="'+f.id+'">Save</button>'+
-              (saved.url?'<a class="btn tiny" href="'+esc(normUrl(saved.url))+'" target="_blank" rel="noopener" style="text-decoration:none;display:inline-block;">Open link</a>':"")+
               (saved.url?'<button type="button" class="btn quiet tiny" data-clear="'+f.id+'">Remove</button>':"")+
-            '</div></div>';
-        }).join("")+'</div>'+
-
-      '<div class="note" style="margin-top:1.25rem;"><span aria-hidden="true">i</span><div>'+
-        '<b>Why there is no automatic sync.</b> This app runs as a single page with no server of its own, and the browser blocks it from '+
-        'fetching other websites. A live sync would need a small server in the middle holding your links. That is a real next step, not a missing button.</div></div>'+
+            '</div>'+(saved.url?'<p class="small" style="color:var(--green);margin-top:.25rem;">Connected. Updates automatically.</p>':"")+'</div>';
+        }).join("")+'</template>'+
 
       '<div class="sheetfoot"><button type="button" class="btn primary" id="cX" style="margin-left:auto;">Done</button></div>'+
       '</div></div>';
 
+    var tpl=$("#connTpl"); if (tpl) $("#connList").innerHTML = tpl.innerHTML;
     document.querySelectorAll("[data-save]").forEach(function(b){
       b.addEventListener("click", function(){
         var id=b.dataset.save, v=document.querySelector('[data-url="'+id+'"]').value.trim();
-        saveFeed(id, v); draw(); toast(v?"Link saved.":"Link removed.");
+        saveFeed(id, v); draw();
+        if (v){ toast("Saved. Bringing it in…"); syncFeeds(true).then(function(){ if (state.modalOpen) draw(); }); }
+        else toast("Link removed.");
       });
     });
     document.querySelectorAll("[data-clear]").forEach(function(b){
@@ -2780,6 +2853,7 @@ function boot(){
         state.subs.push(db.collection(coll).onSnapshot(function(snap){
           var next={}; snap.docs.forEach(function(d){ var v=d.data(); if (v) next[d.id]=v; });
           if (Object.keys(next).length || !state.sample){ dropSample(); state[coll]=next; }
+          if (coll==="items") state.itemsLoaded = true;
           render();
         }, function(err){ console.warn(coll, err); }));
       });
@@ -2787,7 +2861,10 @@ function boot(){
         if (sn.exists){ var v=sn.data()||{};
           state.settings = { pin:v.pin||"", share:Object.assign({ mood:true, stress:true, schedule:true, journal:"themes" }, v.share||{}), people:v.people||[], feeds:v.feeds||{} };
           if (state.role) render(); }
-      }).catch(function(){});
+      }).catch(function(){}).then(function(){
+        if (!CO.sb || state.role!=="teen") return;
+        return CO.sb.rpc("linked_parent_feeds").then(function(r){ if (!r.error) state.parentFeeds = r.data||[]; });
+      }).then(function(){ setTimeout(function(){ syncFeeds(false); }, 1200); }).catch(function(){});
       db.doc("meta/profile").get().then(function(sn){
         if (sn.exists){ var v=sn.data()||{}; state.profile={ name:v.name||"", sport:v.sport||"" }; if (state.role) render(); }
       }).catch(function(){});
