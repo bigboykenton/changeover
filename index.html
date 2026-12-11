@@ -201,11 +201,11 @@ label.fld{ display:flex; flex-direction:column; gap:.25rem; font-size:.75rem; fo
 /* ---------- items ---------- */
 .item{ display:flex; gap:.75rem; align-items:flex-start; padding:.75rem 0; border-top:.0625rem solid var(--line); }
 .item:first-of-type{ border-top:0; }
-.item .tick{ width:1.375rem; height:1.375rem; flex:none; border-radius:.375rem; border:.125rem solid var(--line-strong);
+.item .tick, .plan .tick{ width:1.375rem; height:1.375rem; flex:none; border-radius:.375rem; border:.125rem solid var(--line-strong);
   background:var(--surface); cursor:pointer; display:grid; place-items:center; margin-top:.125rem; padding:0; }
-.item .tick[aria-pressed="true"]{ background:var(--green); border-color:var(--green); }
-.item .tick svg{ width:.875rem; height:.875rem; color:#FFFFFF; opacity:0; }
-.item .tick[aria-pressed="true"] svg{ opacity:1; }
+.item .tick[aria-pressed="true"], .plan .tick[aria-pressed="true"]{ background:var(--green); border-color:var(--green); }
+.item .tick svg, .plan .tick svg{ width:.875rem; height:.875rem; color:#FFFFFF; opacity:0; }
+.item .tick[aria-pressed="true"] svg, .plan .tick[aria-pressed="true"] svg{ opacity:1; }
 .item .body{ flex:1; min-width:0; }
 .item .ttl{ font-weight:500; cursor:pointer; }
 .item.done .ttl{ text-decoration:line-through; color:var(--ink-3); }
@@ -1155,6 +1155,117 @@ function openSuggestion(s){
   $("#sNo").addEventListener("click", close);
 }
 
+
+/* ========== daily plan: spreads homework and test prep so no day gets crushed ========== */
+var EST_DEFAULT = { homework:30, exam:120, project:180 };
+function estOf(t){ return t.estimate || EST_DEFAULT[t.kind] || 30; }
+function loggedExcept(t, day){ var l=t.log||{}, n=0; Object.keys(l).forEach(function(d){ if (d!==day) n+=Number(l[d])||0; }); return n; }
+function dayInfo(d){
+  var evs = itemsOn(d);
+  var game = evs.filter(function(i){ return i.kind==="game"||i.kind==="tournament"; })[0];
+  var prac = evs.filter(function(i){ return i.kind==="practice"||i.kind==="training"; })[0];
+  var wkend = dowIdx(d) >= 5;
+  var cap = game ? 30 : prac ? 75 : (wkend ? 120 : 90);
+  if (!game && isHeavy(d)) cap -= 20;
+  var c = state.checkins[d];
+  var stressed = d===TODAY && c && c.stress>=3;
+  if (stressed) cap = Math.max(20, cap-30);
+  return { cap:cap, game:game, prac:prac, stressed:stressed };
+}
+function buildPlan(){
+  var horizon = iso(addDays(new Date(), 21));
+  var tasks = itemsArr().filter(function(t){
+    return (!t.done || (t.log||{})[TODAY]) && (t.kind==="homework"||t.kind==="exam"||t.kind==="project") && t.date<=horizon && t.date>=iso(addDays(new Date(),-14));
+  }).map(function(t){
+    var last = t.kind==="homework" && t.date<=TODAY ? TODAY : iso(addDays(parseISO(t.date), -1));
+    if (last < TODAY) last = TODAY;
+    return { t:t, last:last, left:Math.max(0, estOf(t) - loggedExcept(t, TODAY)), late:t.date<TODAY };
+  }).filter(function(x){ return x.left>0; })
+    .sort(function(a,b){ return a.last.localeCompare(b.last) || b.left-a.left; });
+  var plan = {}, d = TODAY, guard = 0;
+  while (tasks.some(function(x){ return x.left>0; }) && guard++ < 30){
+    var info = dayInfo(d), room = info.cap, rows = [];
+    tasks.forEach(function(x){
+      if (x.left<=0 || d > x.last) return;
+      var daysLeft = 0;
+      for (var k=d; k<=x.last; k=iso(addDays(parseISO(k),1))) if (!dayInfo(k).game || k===x.last) daysLeft++;
+      daysLeft = Math.max(1, daysLeft);
+      var must = d===x.last;
+      var share = x.t.kind==="homework" ? x.left : Math.min(60, Math.max(20, Math.ceil(x.left/daysLeft/5)*5));
+      if (info.game && !must) return;
+      var amt = must ? x.left : Math.min(share, x.left, Math.max(0, room));
+      if (amt < 15 && !must && amt < x.left) return;
+      if (amt <= 0) return;
+      rows.push({ t:x.t, mins:amt, last:x.last, late:x.late, must:must });
+      x.left -= amt; room -= amt;
+    });
+    plan[d] = { rows:rows, info:info, total:rows.reduce(function(a,r){ return a+r.mins; },0) };
+    d = iso(addDays(parseISO(d),1));
+  }
+  return plan;
+}
+function whenTxt(d){ var r=relDay(d); return (r==="Today"||r==="Tomorrow") ? r.toLowerCase() : r; }
+function planWhy(r){
+  if (r.late) return "Late, do this first";
+  if (r.t.kind==="homework") return "Due "+whenTxt(r.t.date);
+  return (r.t.kind==="exam" ? "Test " : "Due ")+whenTxt(r.t.date)+" · a little each day";
+}
+function planCard(){
+  var plan = buildPlan(), today = plan[TODAY] || { rows:[], info:dayInfo(TODAY), total:0 };
+  var tom = plan[iso(addDays(new Date(),1))];
+  var info = today.info, rows = today.rows;
+  var c = card("topblue plan");
+  var anyTasks = openTasks().some(function(t){ return t.kind==="homework"||t.kind==="exam"||t.kind==="project"; });
+  var doneMins = 0;
+  rows.forEach(function(r){ if ((r.t.log||{})[TODAY] || r.t.done) doneMins += r.mins; });
+  var note = info.game ? "Game day, so only what can't wait."
+    : info.stressed ? "You said today was stressful, so we kept it lighter."
+    : info.prac ? "Practice today, so it's a lighter load. Best time: after practice."
+    : today.total > info.cap+15 ? "Big day. Start at the top of the list."
+    : "Spread out so no day gets crushed.";
+  c.innerHTML = '<div class="cardhead"><div><div class="eyebrow b">Your plan for today</div>'+
+    '<h2 style="margin-top:.25rem;">'+(rows.length ? (doneMins>=today.total ? "All done for today" : "About "+esc(mins(today.total-doneMins))+" of work") : (anyTasks ? "Nothing needed today" : "No homework or tests yet"))+'</h2></div></div>'+
+    (rows.length ? '<p class="small muted" style="margin:-.25rem 0 .75rem;">'+esc(note)+'</p>' : "")+
+    (rows.length ? '<div class="stack" style="gap:.5rem;">'+rows.map(function(r){
+        var done = !!((r.t.log||{})[TODAY] || r.t.done);
+        return '<div class="row" style="gap:.625rem;flex-wrap:nowrap;align-items:center;padding:.625rem .75rem;border-radius:.75rem;background:var(--card-2, rgba(0,0,0,.03));'+(done?"opacity:.7;":"")+'">'+
+          '<button type="button" class="tick" data-pdone="'+esc(r.t.id)+'" data-pm="'+r.mins+'" aria-pressed="'+(done?"true":"false")+'" aria-label="Done for today">'+ICONS.check+'</button>'+
+          '<div style="flex:1;min-width:0;"><div style="font-weight:700;'+(done?"text-decoration:line-through;":"")+'">'+esc(r.t.title)+'</div>'+
+          '<div class="small muted">'+esc(planWhy(r))+'</div></div>'+
+          '<span class="small" style="font-weight:700;white-space:nowrap;">'+esc(mins(r.mins))+'</span>'+
+          (done ? "" : '<button type="button" class="btn primary tiny" data-pgo="'+esc(r.t.id)+'" data-pm="'+r.mins+'">Start</button>')+
+        '</div>'; }).join("")+'</div>'
+      : '<p class="prose small">'+(anyTasks ? "You're ahead. Nothing has to happen today. Rest counts too."
+          : "Add homework, tests and projects on the Schedule tab, or have your parent add them. Your plan for each day shows up here by itself.")+'</p>')+
+    '<div class="row" style="margin-top:.75rem;justify-content:space-between;">'+
+      '<span class="small muted">'+(tom && tom.total ? "Tomorrow: about "+esc(mins(tom.total)) : (rows.length?"Tomorrow: nothing planned yet":""))+'</span>'+
+      '<button type="button" class="btn quiet tiny" id="pHow">How this works</button></div>'+
+    '<div id="pHowBox" hidden class="note" style="margin-top:.5rem;"><span aria-hidden="true">i</span><div>'+
+      'Changeover looks at everything that\'s due and splits it into small daily pieces. Studying for a test is spread over several days, not crammed the night before. '+
+      'Practice days get less, game days get almost nothing, and if you check in stressed it gives you less that day. '+
+      'Tap <b>Start</b> for a focus timer, and tick the box when you\'re done for today. Times are guesses. Tap a task on the Schedule tab to change how long it takes.</div></div>';
+  c.querySelector("#pHow").addEventListener("click", function(){ var b=c.querySelector("#pHowBox"); b.hidden=!b.hidden; });
+  c.querySelectorAll("[data-pgo]").forEach(function(b){
+    b.addEventListener("click", function(){ var t=state.items[b.dataset.pgo]; if (!t) return;
+      openTimer({ id:t.id, title:t.title, estimate:Number(b.dataset.pm) }); });
+  });
+  c.querySelectorAll("[data-pdone]").forEach(function(b){
+    b.addEventListener("click", function(){
+      var t = state.items[b.dataset.pdone]; if (!t) return;
+      var on = b.getAttribute("aria-pressed")!=="true";
+      var log = Object.assign({}, t.log||{});
+      if (on) log[TODAY] = Number(b.dataset.pm); else delete log[TODAY];
+      t.log = log;
+      if (t.kind==="homework") t.done = on;
+      else if (on && loggedExcept(t,"")>=estOf(t)) t.done = true;
+      else if (!on) t.done = false;
+      saveItem(t);
+      if (on) toast(t.done ? "Nice. That one's finished." : "Nice. Done for today.");
+    });
+  });
+  return c;
+}
+
 /* ========== TODAY ========== */
 function viewToday(m){
   var c = state.checkins[TODAY], done = checkedInToday();
@@ -1179,6 +1290,7 @@ function viewToday(m){
   ci.querySelector("#ciBtn").addEventListener("click", function(){ state.dismissed=false; openCheckin(); });
   var sb = ci.querySelector("#sugBtn");
   if (sb) sb.addEventListener("click", function(){ var s=suggestion(c); if (s) openSuggestion(s); });
+  m.insertBefore(planCard(), ci.nextSibling);
 
 
   // today's commitments
@@ -1482,9 +1594,10 @@ function viewSchedule(m){
   // study planning
   var plans = studyPlans();
   var sp = card();
-  sp.innerHTML = '<div class="cardhead"><h3>Study sessions</h3><span class="small muted">Suggestions only</span></div>'+
-    (plans.length ? plans.map(planHTML).join("")
-      : '<p class="prose small">Give an exam or project a due date and a rough number of minutes. Study sessions are then spread over the days before it, and none of them land on a game day.</p>');
+  sp.innerHTML = '<div class="cardhead"><h3>Study plan</h3></div>'+
+    '<p class="prose small">You don\'t need to plan study time yourself. Add a test, project or homework with its due date, and the <b>Today</b> tab tells you what to work on each day, spread out so nothing piles up.</p>'+
+    '<div class="row" style="margin-top:.75rem;"><button type="button" class="btn tiny" id="toToday">See today\'s plan</button></div>';
+  sp.querySelector("#toToday").addEventListener("click", function(){ state.view="today"; render(); window.scrollTo({top:0}); });
   m.appendChild(sp);
   sp.querySelectorAll("[data-plan]").forEach(function(b){
     b.addEventListener("click", function(){
