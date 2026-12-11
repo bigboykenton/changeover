@@ -752,11 +752,28 @@ function saveCheckin(c){ dropSample(); state.checkins[c.date]=c; render();
   if (state.db) qw(function(){ return state.db.doc("checkins/"+c.date).set(c); }); }
 function saveJournal(j){ dropSample(); state.journal[j.id]=j; render();
   if (state.db) qw(function(){ return state.db.doc("journal/"+j.id).set(j); }); }
-function saveItems(list){ if (!list.length) return; dropSample();
+function saveItems(list){ if (!list.length) return;
+  if (state.role==="parent"){
+    list = list.filter(function(i){ var ex=state.items[i.id]; return !ex || ex.byParent; });
+    if (!list.length) return;
+    list.forEach(function(i){
+      CO.sb.rpc("parent_save_item", { p_teen:state.parentTeen, p_item:i }).then(function(r){
+        if (r.error) throw r.error; state.items[i.id]=r.data; render();
+      }).catch(function(e){ console.warn(e); delete state.items[i.id]; render(); toast("That did not save."); });
+      state.items[i.id]=Object.assign({}, i, { byParent:CO.user.id });
+    });
+    render(); return;
+  }
+  dropSample();
   list.forEach(function(i){ state.items[i.id]=i; }); render();
   if (state.db) list.forEach(function(i){ qw(function(){ return state.db.doc("items/"+i.id).set(i); }); }); }
 function saveItem(i){ saveItems([i]); }
 function delItem(id){ delete state.items[id]; render();
+  if (state.role==="parent"){
+    CO.sb.rpc("parent_delete_item", { p_teen:state.parentTeen, p_id:id }).then(function(r){ if (r.error) throw r.error; })
+      .catch(function(e){ console.warn(e); toast("That did not delete."); });
+    return;
+  }
   if (state.db) qw(function(){ return state.db.doc("items/"+id).delete(); }); }
 function saveTried(t){ dropSample(); state.tried[t.id]=t; render();
   if (state.db) qw(function(){ return state.db.doc("tried/"+t.id).set(t); }); }
@@ -956,6 +973,8 @@ function loadParent(teenId){
     state.talk = v.talk || null;
     state.parentTeen = teenId;
     enter("parent");
+    CO.sb.from("docs").select("data").eq("owner", CO.user.id).eq("coll","meta").eq("id","feeds-"+teenId).maybeSingle()
+      .then(function(fr){ if (fr && fr.data && fr.data.data){ state.settings.feeds = fr.data.data; render(); } });
   }).catch(function(e){ console.warn(e); toast("Couldn't load your athlete's view."); });
 }
 function enter(role){
@@ -1215,6 +1234,7 @@ function itemRow(i){
       (i.time?'<span>'+esc(i.time)+'</span>':"")+
       (i.estimate?'<span>'+esc(mins(i.estimate))+'</span>':"")+
       (i.reminder?'<span>Reminder '+esc(i.reminder)+'</span>':"")+
+      (i.byName?'<span>Added by '+esc(i.byName)+'</span>':"")+
       ((i.subtasks||[]).length?'<span>'+subDone+'/'+i.subtasks.length+' steps</span>':"")+
       '</div>'+
       ((i.subtasks||[]).length ? '<ul class="sub">'+i.subtasks.map(function(s,n){
@@ -1547,7 +1567,8 @@ function openItem(id){
   function draw(){
     var k = kindOf(draft.kind);
     $("#modalSlot").innerHTML = '<div class="overlay" id="ovl3" role="dialog" aria-modal="true"><div class="sheet wide">'+
-      '<h2>'+(isNew?"Add to the schedule":"Edit")+'</h2>'+
+      '<h2>'+(isNew?(state.role==="parent"?"Add to their calendar":"Add to the schedule"):"Edit")+'</h2>'+
+      (state.role==="parent"?'<p class="small muted" style="margin-top:.25rem;">It shows up on their schedule, marked as added by you.</p>':"")+
       '<div class="stack" style="gap:.75rem;margin-top:1rem;">'+
         '<label class="fld">What is it<input type="text" id="fT" value="'+esc(draft.title)+'" placeholder="History essay / Soccer practice"></label>'+
         '<div class="row" style="gap:.5rem;align-items:flex-end;">'+
@@ -1571,7 +1592,7 @@ function openItem(id){
       '</div>'+
       '<div class="sheetfoot">'+
         '<button type="button" class="btn primary" id="fSave">Save</button>'+
-        (k.task && !isNew ? '<button type="button" class="btn" id="fTimer">'+ICONS.timer+' Focus timer</button>' : "")+
+        (k.task && !isNew && state.role!=="parent" ? '<button type="button" class="btn" id="fTimer">'+ICONS.timer+' Focus timer</button>' : "")+
         (!isNew ? '<button type="button" class="btn quiet" id="fDel">Delete</button>' : "")+
         '<button type="button" class="btn quiet" id="fX" style="margin-left:auto;">Close</button>'+
       '</div></div></div>';
@@ -1741,22 +1762,31 @@ function saveFeed(id, url){
   st.feeds = Object.assign({}, st.feeds||{});
   if (url) st.feeds[id] = Object.assign({}, st.feeds[id]||{}, { url:url });
   else delete st.feeds[id];
-  saveSettings(st);
+  saveSettings(st); saveParentFeeds();
+}
+function saveParentFeeds(){
+  if (state.role!=="parent" || !CO.sb || !CO.user) return;
+  CO.sb.from("docs").upsert({ owner:CO.user.id, coll:"meta", id:"feeds-"+state.parentTeen, data:state.settings.feeds||{}, updated_at:new Date().toISOString() })
+    .then(function(r){ if (r.error) console.warn(r.error); });
 }
 function markImported(id, n){
   var st = Object.assign({}, state.settings);
   st.feeds = Object.assign({}, st.feeds||{});
   st.feeds[id] = Object.assign({}, st.feeds[id]||{}, { last:TODAY, count:n });
-  saveSettings(st);
+  saveSettings(st); saveParentFeeds();
 }
 function connectionsCard(){
   var c = card("topblue");
   var saved = Object.keys(state.settings.feeds||{}).length;
+  var par = state.role==="parent";
   c.innerHTML = '<div class="cardhead"><div><div class="eyebrow b">Connections</div>'+
-    '<h3 style="margin-top:.25rem;">Bring your calendars in</h3></div>'+
-    '<button type="button" class="btn primary" id="openConn">Open</button></div>'+
-    '<p class="prose small">Google Calendar, Canvas, Schoology, TeamSnap and a dozen more. '+
-    (saved ? saved+' link'+(saved===1?"":"s")+' saved.' : 'Save each link once, then bring the file in whenever you want to update.')+'</p>';
+    '<h3 style="margin-top:.25rem;">'+(par?'Bring their calendars in':'Calendars')+'</h3></div>'+
+    '<button type="button" class="btn '+(par?'primary':'quiet tiny')+'" id="openConn">'+(par?'Open':'Do it myself')+'</button></div>'+
+    (par ? '<p class="prose small">School, team and club calendars: Google Calendar, Canvas, Schoology, TeamSnap and more. '+
+        'Everything you bring in shows on their schedule, so they don\'t have to set it up. '+
+        (saved ? saved+' link'+(saved===1?"":"s")+' saved.' : 'Save each link once, then bring the file in whenever you want to update.')+'</p>'
+      : '<p class="prose small">Your parent or caregiver can bring your school and team calendars in for you from their Changeover account. '+
+        'Anything they add shows up here, marked as added by them.</p>');
   c.querySelector("#openConn").addEventListener("click", openConnections);
   return c;
 }
@@ -1765,7 +1795,7 @@ function openConnections(){
   function draw(){
     var feeds = state.settings.feeds||{};
     $("#modalSlot").innerHTML = '<div class="overlay" role="dialog" aria-modal="true"><div class="sheet wide">'+
-      '<h2>Connect a calendar</h2>'+
+      '<h2>'+(state.role==="parent"?"Connect their calendars":"Connect a calendar")+'</h2>'+
       '<div class="note" style="margin:.75rem 0 1rem;"><span aria-hidden="true">i</span><div>'+
         '<b>Read this once.</b> Every app below gives you a calendar link. That link is the address this app needs. '+
         'This page is not allowed to call out to other websites, so it cannot download the link by itself. '+
@@ -1902,7 +1932,7 @@ function openConnections(){
       saveItems(pick.map(function(e){
         return { id:icsEventId(e.uid), title:e.title, kind:e.kind, date:e.date, time:e.time,
           estimate:0, subtasks:[], done:false, source:"ics" }; }));
-      state.icsParsed=null; toast("Added "+pick.length+" to your schedule."); draw();
+      state.icsParsed=null; toast("Added "+pick.length+" to "+(state.role==="parent"?"their":"your")+" schedule."); draw();
     });
   }
   function drawFreeReview(){
@@ -2306,18 +2336,25 @@ function viewParentWeek(m){
 
   var sel = card();
   var list = itemsOn(state.selDate), c2 = state.checkins[state.selDate];
-  sel.innerHTML = '<div class="cardhead"><h3>'+esc(relDay(state.selDate))+'</h3><span class="small muted">'+esc(shortDate(state.selDate))+'</span></div>'+
+  sel.innerHTML = '<div class="cardhead"><div><h3>'+esc(relDay(state.selDate))+'</h3><span class="small muted">'+esc(shortDate(state.selDate))+'</span></div>'+
+      '<button type="button" class="btn primary tiny" id="pAdd">+ Add to their calendar</button></div>'+
     (c2 && c2.stress ? '<div class="note'+(c2.stress>=3?" warm":"")+'" style="margin-bottom:.75rem;"><span aria-hidden="true">·</span><div>'+
       '<b>They rated this day '+esc(STRESS[c2.stress-1].toLowerCase())+'.</b>'+
       (c2.source?' Biggest source: '+esc(c2.source)+'.':"")+
       (c2.help && c2.help!==HELPS[5] ? ' They said what would help was: '+esc(c2.help.toLowerCase())+'.' : "")+'</div></div>' : "")+
     (list.length ? '<div class="stack" style="gap:.375rem;">'+list.map(function(it){
+        var mine = it.byParent && CO.user && it.byParent===CO.user.id;
         return '<div class="row" style="gap:.5rem;flex-wrap:nowrap;"><span class="pill '+kindOf(it.kind).group+'">'+esc(kindOf(it.kind).label)+'</span>'+
-          '<span style="flex:1;min-width:0;'+(it.done?"text-decoration:line-through;color:var(--ink-3);":"")+'">'+esc(it.title)+'</span>'+
+          '<span style="flex:1;min-width:0;'+(it.done?"text-decoration:line-through;color:var(--ink-3);":"")+'">'+esc(it.title)+
+            (it.byName?' <span class="small muted">· added by '+(mine?'you':esc(it.byName))+'</span>':"")+'</span>'+
+          (mine?'<button type="button" class="btn quiet tiny" data-pedit="'+esc(it.id)+'">Edit</button>':"")+
           (it.time?'<span class="small muted">'+esc(it.time)+'</span>':"")+
           (it.estimate?'<span class="small muted">'+esc(mins(it.estimate))+'</span>':"")+'</div>'; }).join("")+'</div>'
-      : '<p class="prose small">Nothing on this day.</p>');
+      : '<p class="prose small">Nothing on this day yet. Add practices, games, and due dates so they don\'t have to.</p>');
   m.appendChild(sel);
+  sel.querySelector("#pAdd").addEventListener("click", function(){ openItem(null); });
+  sel.querySelectorAll("[data-pedit]").forEach(function(b){ b.addEventListener("click", function(){ openItem(b.dataset.pedit); }); });
+  m.appendChild(connectionsCard());
 
   var up = itemsArr().filter(function(i2){ return i2.date>=TODAY && dayGap(TODAY,i2.date)<=14 &&
     (kindOf(i2.kind).task || i2.kind==="game" || i2.kind==="tournament" || i2.kind==="club"); })
